@@ -1,4 +1,4 @@
-name: Build Detector V9
+name: Build Detector V10
 
 on:
   push:
@@ -14,10 +14,165 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify V9 source
+      - name: Extract verified V9
         run: |
-          echo "ff9227eb2aba69d763e1e77be3642ff17872e6b65dbba0dbc895a37a83d1facc  Detector9.zip" | sha256sum -c -
-          unzip -o Detector9.zip
+          for f in *.zip; do
+            if echo "ff9227eb2aba69d763e1e77be3642ff17872e6b65dbba0dbc895a37a83d1facc  $f" | sha256sum -c -; then
+              unzip -o "$f"
+              exit 0
+            fi
+          done
+          echo "V9 source not found"
+          exit 1
+
+      - name: Upgrade detection engine
+        run: |
+          cd TwoXDetector
+          python3 <<'PY'
+          from pathlib import Path
+          root = Path("app/src/main/java/com/twox/detector")
+          p = root / "Detector.java"
+          s = p.read_text()
+          s = s.replace("private int w,h,step;", "private final WideRings extra=new WideRings(); private int w,h,step;")
+          s = s.replace("classify(p);matches.clear();search(mode);", "matches.clear();if(mode==4){for(Match q:extra.find(p,w,h))add(q);}else{classify(p);search(mode);}matches.sort((a,b)->Float.compare(b.score,a.score));")
+          p.write_text(s)
+
+          for name in ["MainActivity.java","AutoTapService.java","CaptureService.java"]:
+              p = root / name
+              s = p.read_text()
+              s = s.replace("2× Detector 9.0","2× Detector 10.0")
+              s = s.replace('"Low","Normal","High","Maximum"','"Low","Normal","High","Maximum","Large red rings"')
+              s = s.replace("Math.min(3,c.getSharedPreferences","Math.min(4,c.getSharedPreferences")
+              s = s.replace('getInt("sensitivity",1)','getInt("sensitivity",4)')
+              s = s.replace("sensitivity(this)+1)%4","sensitivity(this)+1)%5")
+              if name == "CaptureService.java":
+                  s = s.replace("Detector.Match m=detector.find", 'if(WideRings.purchaseScreen(pixels,width,height)){getSharedPreferences("options",MODE_PRIVATE).edit().putBoolean("autoTap",false).apply();targets.clear();status="Possible purchase screen: Auto OFF";lastTapReason="Possible purchase dialog";if(recording&&rec!=null)rec.offer(pixels,width,height,now,-1,-1);return;}\nDetector.Match m=detector.find')
+                  s = s.replace("return !t.pending&&", "return !t.pending&&(previousMode!=4||t.completed==0)&&")
+              p.write_text(s)
+
+          p = Path("app/build.gradle")
+          p.write_text(p.read_text().replace("versionCode 9; versionName '9.0'","versionCode 10; versionName '10.0'"))
+          p = Path("app/src/main/AndroidManifest.xml")
+          p.write_text(p.read_text().replace("2× Detector 9.0","2× Detector 10.0"))
+          PY
+
+          cat > app/src/main/java/com/twox/detector/WideRings.java <<'JAVA'
+          package com.twox.detector;
+          import java.util.*;
+          final class WideRings {
+            private static final int N=24;
+            private static final double[] C=new double[N],S=new double[N];
+            static {
+              for(int i=0;i<N;i++){
+                C[i]=Math.cos(i*2*Math.PI/N);
+                S[i]=Math.sin(i*2*Math.PI/N);
+              }
+            }
+            private int w,h;
+            private byte[] mask,spread;
+            private int[][][] offsets;
+            private int[] radii;
+
+            private int off(int a,int r){
+              return (int)Math.round(C[a]*r)+w*(int)Math.round(S[a]*r);
+            }
+
+            private void setup(int w,int h){
+              if(this.w==w&&this.h==h)return;
+              this.w=w;this.h=h;
+              mask=new byte[w*h];
+              spread=new byte[w*h];
+              int d=Math.min(w,h);
+              int lo=Math.round(d*.13f);
+              int hi=Math.round(d*.265f);
+              int step=Math.max(3,d/100);
+              radii=new int[(hi-lo)/step+1];
+              offsets=new int[radii.length][N][3];
+              for(int j=0;j<radii.length;j++){
+                int r=radii[j]=lo+j*step;
+                for(int a=0;a<N;a++){
+                  offsets[j][a][0]=off(a,r);
+                  offsets[j][a][1]=off(a,r-7);
+                  offsets[j][a][2]=off(a,r+7);
+                }
+              }
+            }
+
+            List<Detector.Match> find(int[] p,int w,int h){
+              ArrayList<Detector.Match> out=new ArrayList<>();
+              if(w<100||h<100)return out;
+              setup(w,h);
+              for(int i=0;i<mask.length;i++){
+                int c=p[i],r=c>>>16&255,g=c>>>8&255,b=c&255;
+                mask[i]=(byte)(r>165&&r-g>70&&r-b>65&&g<145?1:0);
+              }
+              Arrays.fill(spread,(byte)0);
+              for(int y=3;y<h-3;y++)
+                for(int x=3,k=y*w+x;x<w-3;x++,k++)
+                  spread[k]=(byte)(mask[k]|mask[k-3]|mask[k+3]|
+                    mask[k-3*w]|mask[k+3*w]|mask[k-2*w-2]|
+                    mask[k+2*w+2]|mask[k-2*w+2]|mask[k+2*w-2]);
+
+              int step=Math.max(4,Math.min(w,h)/90);
+              for(int j=0;j<radii.length;j++){
+                int m=radii[j]+10;
+                int[][] o=offsets[j];
+                for(int y=m;y<h-m;y+=step)
+                  for(int x=m;x<w-m;x+=step){
+                    int k=y*w+x,red=0;
+                    for(int a=0;a<N;a+=3)
+                      if(spread[k+o[a][0]]!=0)red++;
+                    if(red<5)continue;
+                    Detector.Match best=null;
+                    for(int yy=y-2;yy<=y+2;yy+=2)
+                      for(int xx=x-2;xx<=x+2;xx+=2){
+                        if(xx<m||xx>=w-m||yy<m||yy>=h-m)continue;
+                        Detector.Match q=verify(j,xx,yy);
+                        if(q!=null&&(best==null||q.score>best.score))best=q;
+                      }
+                    if(best!=null){
+                      boolean found=false;
+                      for(int i=0;i<out.size();i++){
+                        Detector.Match q=out.get(i);
+                        if(Math.hypot(q.x-best.x,q.y-best.y)<Math.max(q.radius,best.radius)*.7){
+                          if(best.score>q.score)out.set(i,best);
+                          found=true;break;
+                        }
+                      }
+                      if(!found)out.add(best);
+                    }
+                  }
+              }
+              return out;
+            }
+
+            private Detector.Match verify(int j,int x,int y){
+              int k=y*w+x,red=0,sectors=0,edge=0;
+              int[][] o=offsets[j];
+              for(int a=0;a<N;a++){
+                if(spread[k+o[a][0]]!=0){
+                  red++;
+                  sectors|=1<<(a/6);
+                  if(mask[k+o[a][1]]==0&&mask[k+o[a][2]]==0)edge++;
+                }
+              }
+              if(red<17||Integer.bitCount(sectors)<3||edge<13)return null;
+              return new Detector.Match(x,y,radii[j],Math.min(.99f,red/24f));
+            }
+
+            static boolean purchaseScreen(int[] p,int w,int h){
+              int dark=0,total=0,blue=0;
+              for(int y=h/12;y<h*9/10;y+=Math.max(2,h/30))
+                for(int x=w*3/10;x<w*7/10;x+=Math.max(2,w/40)){
+                  int c=p[y*w+x],r=c>>>16&255,g=c>>>8&255,b=c&255;
+                  total++;
+                  if(r<58&&g<63&&b<75)dark++;
+                  if(b>75&&b>r*1.6&&b>g*1.3&&r<70)blue++;
+                }
+              return dark>total*.65&&blue>total*.025;
+            }
+          }
+          JAVA
 
       - uses: actions/setup-java@v4
         with:
@@ -33,12 +188,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Compile V9
+      - name: Compile V10
         working-directory: TwoXDetector
         run: gradle clean assembleDebug --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Detector-V9-NEW
+          name: Detector-V10
           path: TwoXDetector/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
